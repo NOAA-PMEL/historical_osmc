@@ -7,6 +7,8 @@ redis_instance = redis.StrictRedis.from_url(
     os.environ.get("REDIS_URL", "redis://127.0.0.1:6379")
 )
 
+TIME_TO_LIVE = 3600
+
 catgory_order = [
     'C-MAN WEATHER STATIONS',	
     'CLIMATE REFERENCE MOORED BUOYS',

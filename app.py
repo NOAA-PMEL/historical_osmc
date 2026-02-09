@@ -15,8 +15,10 @@ import os
 import json
 import db
 import numpy as np
-import datetime
+from datetime import datetime, timezone
 from io import StringIO
+from dateutil.relativedelta import relativedelta
+from dateutil import parser
 
 import constants
 
@@ -25,9 +27,10 @@ import diskcache
 from celery import Celery
 
 import colorcet as cc
+from requests.models import to_key_val_list
 
-dataset_start = '2020-01-01'
-dataset_end = '2024-12-31'
+dataset_start = '2012-01-01'
+dataset_end = '2025-12-31'
 dataset_future = '2075-12-31'
 plot_bg = 'rgba(1.0, 1.0, 1.0 ,1.0)'
 map_height = 520
@@ -37,10 +40,57 @@ marker_size = 9
 trace_size = 12
 row_height = 450
 
+ds_start_obj = parser.parse(dataset_start)
+ds_end_obj = parser.parse(dataset_end)
+
+start_year = ds_start_obj.year
+end_year = ds_end_obj.year
+
+year_options = []
+for year in range(start_year, end_year + 1):
+    year_options.append({'label': str(year), 'value': str(year)})
+
 def cc_color_set(index, palette):
     rgb = px.colors.convert_to_RGB_255(palette[index])
     hexi = '#%02x%02x%02x' % rgb
     return hexi
+
+
+def update_cache(start_date, end_date):
+    start_obj = parser.parse(start_date)
+    end_obj = parser.parse(end_date)
+
+    f_start_date = start_obj.isoformat()
+    end_obj.replace(hour=23, minute=59, second=59)
+    f_end_date = end_obj.isoformat()
+
+    key = f"key_{f_start_date}_{f_end_date}"
+    if not redis_instance.hexists(key, CACHE_FIELD_SUMMARY) or not redis_instance.hexists(key, CACHE_FIELD_TOTALS):
+        df, total = db.get_summary(start_date, end_date)
+        redis_instance.hset(key, CACHE_FIELD_SUMMARY, json.dumps(df.to_json()))
+        redis_instance.hset(key, CACHE_FIELD_TOTALS, json.dumps(total.to_json()))
+        redis_instance.expire(key, constants.TIME_TO_LIVE)
+    else:
+        df = pd.read_json(StringIO(json.loads(redis_instance.hget(key, CACHE_FIELD_SUMMARY).decode('utf-8'))))
+    return df
+
+
+
+def make_sundays(d1, d2):
+    # If not on a Sunday, move back to previous Sunday
+    weekday1 = d1.weekday()
+    weekday2 = d2.weekday()
+    if weekday1 < 6:
+        sunday1 = (d1 - datetime.timedelta(days=weekday1)) - datetime.timedelta(days=1)
+    else:
+        sunday1 = d1
+    if weekday2 < 6:
+        sunday2 = (d2 - datetime.timedelta(days=weekday2)) - datetime.timedelta(days=1)
+    else:
+        sunday2 = d2
+    sunday2.replace(hour=23, minute=59, second=59)
+    return sunday1, sunday2
+
 
 platform_color = {
     'ARGO' : cc_color_set(0, cc.glasbey_bw_minc_20),
@@ -107,6 +157,14 @@ platforms = [
     'TIDE GAUGE STATIONS (GENERIC)'
 ]
 
+CACHE_FIELD_SUMMARY = "summary"
+CACHE_FIELD_TOTALS = "totals"
+CACHE_FIELD_STORMS = "storms"
+CACHE_FIELD_STORM_DATES = "storm_dates"
+CACHE_FIELD_STORM_PLATFORMS = 'storm-platform-data'
+CACHE_FIELD_PLATFORM_DATA = "platform_data"
+CACHE_FIELD_WEEK_DATA = "week_data"
+
 
 celery_app = Celery(broker=os.environ.get("REDIS_URL", "redis://127.0.0.1:6379"), backend=os.environ.get("REDIS_URL", "redis://127.0.0.1:6379"))
 if os.environ.get("DASH_ENTERPRISE_ENV") == "WORKSPACE":
@@ -127,9 +185,10 @@ app.setup_shortcuts(
 )
 
 redis_instance = redis.StrictRedis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379"))
-df, total = db.get_summary(dataset_start, '2020-01-31')
-redis_instance.hset("cache", "summary", json.dumps(df.to_json()))
-redis_instance.hset("cache", "totals", json.dumps(total.to_json()))
+first_display_start = datetime.strptime(dataset_start, '%Y-%m-%d')
+first_display_end = first_display_start + relativedelta(months=1)
+first_display_end.replace(hour=23, minute=59, second=59)
+df = update_cache(first_display_start.isoformat(), first_display_end.isoformat())
 
 platforms = db.get_platforms(dataset_start, dataset_future)
 code_options = []
@@ -205,7 +264,7 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
                         dcc.Input(id='start-date-picker', type="date", min=dataset_start, max=dataset_end, value=dataset_start),
                     ]),
                     ddk.ControlItem(children=[
-                        dcc.Input(id='end-date-picker', type='date', min=dataset_start, max=dataset_end, value='2020-01-31')
+                        dcc.Input(id='end-date-picker', type='date', min=dataset_start, max=dataset_end, value=first_display_end.strftime('%Y-%m-%d'))
                     ]),
                     ddk.ControlItem(children=[
                         html.Button(id='update', children='Update', style={'margin-left': '35%', 'margin-right': '20%'}),
@@ -330,13 +389,7 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
                         multi=False,
                         searchable=True,
                         clearable=True,
-                        options={
-                            "2020": "2020",
-                            "2021": "2021",
-                            "2022": "2022",
-                            "2023": "2023",
-                            "2024": "2024"
-                        }
+                        options=year_options
                     ),
                 ]),
                 ddk.ControlItem(label='Select a Storm:', children=[
@@ -430,7 +483,11 @@ def get_storms(year):
     options = []
     if year is not None and len(year) > 0:
         df = db.get_storms_by_year(year)
-        redis_instance.hset("cache", "storm_data", json.dumps(df.to_json()))
+
+        # This does not appear to get used???
+        # storm_key = f"storm_{year}"
+        # redis_instance.hset(storm_key, CACHE_FIELD_STORMS, json.dumps(df.to_json()))
+
         df['label'] = df['NAME'] + ' (' + df['MIN_ISO_TIME'].str.slice(0, 10) + ', ' + df['MAX_ISO_TIME'].str.slice(0, 10) + ')'
         df = df[['SID','label']]
         df.rename(columns={'SID':'value'}, inplace=True)
@@ -480,8 +537,14 @@ def make_storm_map(sid, storm_marker_color, storm_marker_size, in_current_platfo
                                     lon=[sdf['LON'].iloc[i],sdf['LON'].iloc[i+1]],
                                     lat=[sdf['LAT'].iloc[i],sdf['LAT'].iloc[i+1]],
                                     line_color='red', showlegend=False, hoverinfo='skip'))
-    redis_instance.hset('cache', 'storm-start', str(sdf['ISO_TIME'].min()))
-    redis_instance.hset('cache', 'storm-end', str(sdf['ISO_TIME'].max()))
+
+    storm_dates = {
+        "storm_start": str(sdf['ISO_TIME'].min()),
+        "storm_end": str(sdf['ISO_TIME'].max())
+    }
+    storm_key = f"storm_{sid}"
+    redis_instance.hset(storm_key, CACHE_FIELD_STORM_DATES, json.dumps(storm_dates))
+    redis_instance.expire(storm_key, constants.TIME_TO_LIVE)
 
     df = db.get_platform_locations(sdf['ISO_TIME'].min(), sdf['ISO_TIME'].max())
     df.loc[:,'trace_text'] = df['observation_date'].astype(str) + "<br>" + df['platform_type'] + "<br>" + df['country'] + "<br>" + df['platform_code']
@@ -510,7 +573,7 @@ def make_storm_map(sid, storm_marker_color, storm_marker_size, in_current_platfo
 
     if in_current_platform is not None and len(in_current_platform) > 0:
         # Plot the platform trace
-        trace_df = pd.read_json(StringIO(json.loads(redis_instance.hget("cache", "storm-platform-data").decode('utf-8'))))
+        trace_df = pd.read_json(StringIO(json.loads(redis_instance.hget(f"platforms_{storm_key}", CACHE_FIELD_STORM_PLATFORMS).decode('utf-8'))))
         trace_df['observation_date'] = pd.to_datetime(trace_df['observation_date'], unit='ms')
         platform_trace = go.Scattermap(lat=trace_df["latitude"], lon=trace_df["longitude"], 
                                     hovertext=trace_df['trace_text'],
@@ -574,15 +637,18 @@ def make_storm_map(sid, storm_marker_color, storm_marker_size, in_current_platfo
     ],
     [
         Input('current-platform', 'data')
+    ],
+    [
+        State('storm', 'value')
     ], prevent_initial_call=True
 )
-def plot_timeseries(current_platform):
+def plot_timeseries(current_platform, in_sid):
     if current_platform is None:
         return [get_blank('Select a reporting platform from the map.'), get_blank("Click on a reporting platform.")]
     else:
         out_platform_code = current_platform
         # hget data
-        df = pd.read_json(StringIO(json.loads(redis_instance.hget("cache", "storm-platform-data").decode('utf-8'))))
+        df = pd.read_json(StringIO(json.loads(redis_instance.hget(f"platforms_storm_{in_sid}", CACHE_FIELD_STORM_PLATFORMS).decode('utf-8'))))
         df['platform_code'] = df['platform_code'].astype(str)
         df['observation_date'] = pd.to_datetime(df['observation_date'], unit='ms')
         columns_remaining = df.columns
@@ -656,9 +722,12 @@ def plot_timeseries(current_platform):
     ],
     [
         Input('platforms-storms', 'clickData')
+    ],
+    [
+        State('storm', 'value')
     ], prevent_initial_call=True
 )
-def set_platform_code_from_map(state_in_click):
+def set_platform_code_from_map(state_in_click, in_sid):
     out_platform_code = None
     if state_in_click is not None:
         fst_point = state_in_click['points'][0]
@@ -666,11 +735,17 @@ def set_platform_code_from_map(state_in_click):
             out_platform_code = fst_point['customdata']
     if out_platform_code is not None:
         # Get and cache the platform data.
-        start_date = redis_instance.hget('cache', 'storm-start').decode('utf-8')
-        end_date = redis_instance.hget('cache', 'storm-end').decode('utf-8')
-        df = db.get_data_from_bq(out_platform_code, start_date, end_date)
-        df.dropna(axis=1, how='all', inplace=True)
-        redis_instance.hset('cache','storm-platform-data', json.dumps(df.to_json()))
+        if in_sid is not None and len(in_sid) > 0:
+            key = f"storm_{in_sid}"
+            storm_dates_j = redis_instance.hget(key, CACHE_FIELD_STORM_DATES).decode('utf-8')
+            storm_dates = json.loads(storm_dates_j)
+            start_date = storm_dates['storm_start']
+            end_date = storm_dates['storm_end']
+            df = db.get_data_from_bq(out_platform_code, start_date, end_date)
+            df.dropna(axis=1, how='all', inplace=True)
+            pkey = f"platforms_{key}"
+            redis_instance.hset(pkey, CACHE_FIELD_STORM_PLATFORMS, json.dumps(df.to_json()))
+            redis_instance.expire(pkey, constants.TIME_TO_LIVE)
     return [out_platform_code]
     
 
@@ -692,7 +767,9 @@ def update_platform_data(in_platform_code):
         if df is None:
             print('get_platform_data returned None for', in_platform_code)
             return no_update
-        redis_instance.hset("cache", "platform_data", json.dumps(df.to_json()))
+        pkey = f"platform_{in_platform_code}"
+        redis_instance.hset(pkey, CACHE_FIELD_PLATFORM_DATA, json.dumps(df.to_json()))
+        redis_instance.expire(pkey, constants.TIME_TO_LIVE)
         return ['data']
 
 
@@ -712,28 +789,20 @@ def update_platform_data(in_platform_code):
     ], prevent_initial_call=True, background=True
 )
 def week_update_data(week_click, min_nobs, in_week_start, in_week_end, in_week_var):
-    d1 = datetime.datetime.strptime(in_week_start, '%Y-%m-%d')
-    d2 = datetime.datetime.strptime(in_week_end, '%Y-%m-%d')
-
-    # If not on a Sunday, move back to previous Sunday
-    weekday1 = d1.weekday()
-    weekday2 = d2.weekday()
-    if weekday1 < 6:
-        sunday1 = (d1 - datetime.timedelta(days=weekday1)) - datetime.timedelta(days=1)
-    else:
-        sunday1 = d1
-    if weekday2 < 6:
-        sunday2 = (d2 - datetime.timedelta(days=weekday2)) - datetime.timedelta(days=1)
-    else:
-        sunday2 = d2
-
+    d1 = datetime.strptime(in_week_start, '%Y-%m-%d')
+    d2 = datetime.strptime(in_week_end, '%Y-%m-%d')
+    sunday1, sunday2 = make_sundays(d1, d2)
     
     if min_nobs is None:
         return exceptions.PreventUpdate
     else:
         min_nobs = int(min_nobs)
+    start_sunday = sunday1.isoformat()
+    end_sunday = sunday2.isoformat()
     df = db.counts_by_week(sunday1.strftime('%Y-%m-%d'), sunday2.strftime('%Y-%m-%d'), in_week_var)
-    redis_instance.hset("cache", "week_data", json.dumps(df.to_json()))
+    tkey = f"week_data_{start_sunday}_{end_sunday}"
+    redis_instance.hset(tkey, CACHE_FIELD_WEEK_DATA, json.dumps(df.to_json()))
+    redis_instance.expire(tkey, constants.TIME_TO_LIVE)
     return ['data', '']
 
 
@@ -759,23 +828,16 @@ def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
         return [get_blank('Fill out the form on the left with the minimum number of observations, the parameter, and the date range and click "Update".'), '']
     else:
         in_min_nobs = int(in_min_nobs)
-    jstr = json.loads(redis_instance.hget("cache", "week_data"))
+
+    d1 = datetime.strptime(week_start, '%Y-%m-%d')
+    d2 = datetime.strptime(week_end, '%Y-%m-%d')
+
+    sunday1, sunday2 = make_sundays(d1, d2)
+
+    jstr = json.loads(redis_instance.hget(f"week_data_{sunday1.isoformat()}_{sunday2.isoformat()}", "week_data"))
     df = pd.read_json(StringIO(jstr))
     
-    d1 = datetime.datetime.strptime(week_start, '%Y-%m-%d')
-    d2 = datetime.datetime.strptime(week_end, '%Y-%m-%d')
 
-    # If not on a Sunday, move back to previous Sunday
-    weekday1 = d1.weekday()
-    weekday2 = d2.weekday()
-    if weekday1 < 6:
-        sunday1 = (d1 - datetime.timedelta(days=weekday1)) - datetime.timedelta(days=1)
-    else:
-        sunday1 = d1
-    if weekday2 < 6:
-        sunday2 = (d2 - datetime.timedelta(days=weekday2)) - datetime.timedelta(days=1)
-    else:
-        sunday2 = d2
 
     s1f = sunday1.strftime('%Y-%m-%d')
     s2f = sunday2.strftime('%Y-%m-%d')    
@@ -809,10 +871,13 @@ def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
     ],
     [
         Input('platform-data', 'data')
+    ],
+    [
+        State('platform-code', 'value')
     ], prevent_initial_call=True
 )
-def update_bar_chart(data_trigger):
-    jstr = json.loads(redis_instance.hget("cache", "platform_data"))
+def update_bar_chart(data_trigger, in_platform_code):
+    jstr = json.loads(redis_instance.hget(f"platform_{in_platform_code}", CACHE_FIELD_PLATFORM_DATA))
     df = pd.read_json(StringIO(jstr))
     df['platform_code'] = df['platform_code'].astype(str)
     df = df.groupby('platform_code', as_index=False).count()
@@ -840,10 +905,13 @@ def update_bar_chart(data_trigger):
     [
         Input('platform-data', 'data'),
         Input('parameter', 'value')
+    ],
+    [
+        State('platform-code', 'value')
     ], prevent_initial_call=True
 )
-def update_data_plot(data_trigger, in_parameter):
-    jstr = json.loads(redis_instance.hget("cache", "platform_data"))
+def update_data_plot(data_trigger, in_parameter, in_platform_code):
+    jstr = json.loads(redis_instance.hget(f"platform_{in_platform_code}", CACHE_FIELD_PLATFORM_DATA))
     df = pd.read_json(StringIO(jstr))
     df['observation_date'] = pd.to_datetime(df['observation_date'], unit='ms')
     df = df.sort_values(['observation_date', 'platform_code'])
@@ -880,7 +948,7 @@ def update_platform_summary_map(summary_platform_code):
     if summary_platform_code is None or len(summary_platform_code) == 0:
         return no_update
     else:
-        df = db.get_summary_for_platform('2020-01-01', '2075-01-01', summary_platform_code)
+        df = db.get_summary_for_platform(dataset_start, dataset_future, summary_platform_code)
         sdf = df.groupby(['gid', 'latitude', 'longitude'], as_index=False).sum()
         sdf['colorby'] = np.log10(sdf['obs'])
         # pdf[:'obs'] = pdf.loc[pdf['mask']] = np.nan
@@ -916,16 +984,26 @@ def update_platform_summary_map(summary_platform_code):
 def update_graph(platform_type, data_change, in_start_date, in_end_date):
     if len(platform_type) == 0:
         return go.Figure(), 'No platform selected.', 'nothing'
+
+    start_obj = parser.parse(in_start_date)
+    end_obj = parser.parse(in_end_date)
+
+    f_start_date = start_obj.isoformat()
+    end_obj.replace(hour=23, minute=59, second=59)
+    f_end_date = end_obj.isoformat()
+
+    key = f"key_{f_start_date}_{f_end_date}"
     if 'all' in platform_type:
-        pdf = pd.read_json(StringIO(json.loads(redis_instance.hget("cache", "totals").decode('utf-8'))))
+        pdf = pd.read_json(StringIO(json.loads(redis_instance.hget(key, CACHE_FIELD_TOTALS).decode('utf-8'))))
         platforms = 'all platforms'
     else:
-        df = pd.read_json(StringIO(json.loads(redis_instance.hget("cache", "summary").decode('utf-8'))))
-        pdf = df.loc[df['platform_type'].isin(platform_type)]
+        df = pd.read_json(StringIO(json.loads(redis_instance.hget(key, CACHE_FIELD_SUMMARY).decode('utf-8'))))
+        # Boolean filter is already a memory copy, this just makes it explicit to avoid spurious warning.
+        pdf = df.loc[df['platform_type'].isin(platform_type)].copy() 
         pdf.groupby(['gid']).sum()
         platforms = ",".join(platform_type)
     # There are no zeros because of the query pdf['mask'] = pdf.loc[:,pdf['obs'] == 0]
-    pdf['colorby'] = np.log10(pdf['obs'])
+    pdf.loc[:,'colorby'] = np.log10(pdf['obs'])
     # pdf[:'obs'] = pdf.loc[pdf['mask']] = np.nan
     title = f'Count of observations of {platforms} from {in_start_date} to {in_end_date} in each 5\u00B0 x 5\u00B0 grid cell.'
     figure = px.scatter_geo(pdf, lat="latitude", lon="longitude", color='colorby', color_continuous_scale=px.colors.sequential.YlOrRd, 
@@ -956,10 +1034,8 @@ def update_graph(platform_type, data_change, in_start_date, in_end_date):
         State('platform-dropdown', 'value')
     ], prevent_initial_call=True, background=True
 )
-def update_cache(click, start_date, end_date, values):
-    df, total = db.get_summary(start_date, end_date)
-    redis_instance.hset("cache", "summary", json.dumps(df.to_json()))
-    redis_instance.hset("cache", "totals", json.dumps(total.to_json()))
+def process_update(click, start_date, end_date, values):
+    df = update_cache(start_date, end_date)
     platform_options = [{'label': 'All', 'value': 'all'}]
     platforms = df['platform_type'].unique()
     for platform in sorted(platforms):
