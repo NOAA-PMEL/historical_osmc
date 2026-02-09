@@ -249,24 +249,27 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
         dcc.Tab(label='Summary Map', children = [
             ddk.ControlCard(width=.25, children=[
                 ddk.CardHeader(title='Summary Map Controls'),
-                ddk.ControlItem(label="Platform Type", children=[
-                    dcc.Dropdown(
-                        id='platform-dropdown',
-                        options=platform_options,
-                        multi=True,
-                        clearable=False,
-                        value=['VOSCLIM']
-                    ),
+                ddk.ControlCard(orientation='horizontal', children=[
+                    ddk.CardHeader('Platform'),
+                    ddk.ControlItem(label="Platform Type", children=[
+                        dcc.Dropdown(
+                            id='platform-dropdown',
+                            options=platform_options,
+                            multi=True,
+                            clearable=False,
+                            value=['VOSCLIM']
+                        ),
+                    ]),
                 ]),
                 ddk.ControlCard(orientation='horizontal', children=[
                     ddk.CardHeader('Time Range'),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=.5, children=[
                         dcc.Input(id='start-date-picker', type="date", min=dataset_start, max=dataset_end, value=dataset_start),
                     ]),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=.5, children=[
                         dcc.Input(id='end-date-picker', type='date', min=dataset_start, max=dataset_end, value=first_display_end.strftime('%Y-%m-%d'))
                     ]),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=1., children=[
                         html.Button(id='update', children='Update', style={'margin-left': '35%', 'margin-right': '20%'}),
                     ],),
                 ]),
@@ -1044,4 +1047,4 @@ def process_update(click, start_date, end_date, values):
 
 
 if __name__ == '__main__':
-    app.run_server(debug=True, dev_tools_props_check=False)
+    app.run(debug=True, dev_tools_props_check=False)
