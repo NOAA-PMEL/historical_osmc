@@ -1,7 +1,7 @@
 from math import ceil
 from re import A
 from dash import dcc, html, Input, Output, State, no_update, DiskcacheManager, CeleryManager, exceptions, Dash
-from dash.dash import PreventUpdate
+from dash.exceptions import PreventUpdate
 import plotly
 import dash_design_kit as ddk
 import dash_ag_grid as dag
