@@ -1,6 +1,5 @@
 celery
 dash-design-kit
-dash-enterprise-libraries
 dash
 gunicorn
 pandas>=1.5
