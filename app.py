@@ -31,7 +31,7 @@ from requests.models import to_key_val_list
 dataset_start = '2012-01-01'
 dataset_end = '2025-12-31'
 dataset_future = '2075-12-31'
-plot_bg = 'rgba(1.0, 1.0, 1.0 ,1.0)'
+plot_bg = 'white'
 map_height = 520
 center = {'lon': 0.0, 'lat': 0.0}
 zoom = 1.4
