@@ -1,8 +1,7 @@
 from math import ceil
 from re import A
-from dash import dcc, html, Input, Output, State, no_update, DiskcacheManager, CeleryManager, exceptions
+from dash import dcc, html, Input, Output, State, no_update, DiskcacheManager, CeleryManager, exceptions, Dash
 from dash.dash import PreventUpdate
-from dash_enterprise_libraries import EnterpriseDash
 import plotly
 import dash_design_kit as ddk
 import dash_ag_grid as dag
@@ -176,13 +175,8 @@ else:
     # For production...
     background_callback_manager = CeleryManager(celery_app)
 
-app = EnterpriseDash(__name__, title='Historical OSMC', background_callback_manager=background_callback_manager, )
+app = Dash(__name__, title='Historical OSMC', background_callback_manager=background_callback_manager, )
 server = app.server  # expose server variable for Procfile
-app.setup_shortcuts(
-    # logo=app.get_asset_url('GOMO_Lockup_Outlines-2.svg'),
-    title="Summary Information for the Historical OSMC", # Default: app.title
-    size="normal" # Can also be "slim"
-)
 
 redis_instance = redis.StrictRedis.from_url(os.environ.get("REDIS_URL", "redis://127.0.0.1:6379"))
 first_display_start = datetime.strptime(dataset_start, '%Y-%m-%d')
@@ -245,6 +239,7 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
     #                 "  For the latest forecasts and critical weather information, visit ",
     #                 dcc.Link(href="https://weather.gov", target="_blank", style={"color":"blue","text-decoration":"underline"}, children="weather.gov.")
     #             ]),
+    ddk.Header(ddk.Title("Summary Information for the Historical OSMC")),
     dcc.Tabs([
         dcc.Tab(label='Summary Map', children = [
             ddk.ControlCard(width=.25, children=[
