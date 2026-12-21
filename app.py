@@ -14,8 +14,8 @@ import os
 import json
 import db
 import numpy as np
-from datetime import datetime, timezone
-from io import StringIO
+from datetime import datetime, timezone, timedelta
+from io import StringIO, BytesIO
 from dateutil.relativedelta import relativedelta
 from dateutil import parser
 
@@ -80,11 +80,11 @@ def make_sundays(d1, d2):
     weekday1 = d1.weekday()
     weekday2 = d2.weekday()
     if weekday1 < 6:
-        sunday1 = (d1 - datetime.timedelta(days=weekday1)) - datetime.timedelta(days=1)
+        sunday1 = (d1 - timedelta(days=weekday1)) - timedelta(days=1)
     else:
         sunday1 = d1
     if weekday2 < 6:
-        sunday2 = (d2 - datetime.timedelta(days=weekday2)) - datetime.timedelta(days=1)
+        sunday2 = (d2 - timedelta(days=weekday2)) - timedelta(days=1)
     else:
         sunday2 = d2
     sunday2.replace(hour=23, minute=59, second=59)
@@ -311,13 +311,13 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
                 ]),
                 ddk.ControlCard(orientation='horizontal', children=[
                     ddk.CardHeader(title='for this date range:'),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=.5, children=[
                         dcc.Input(id='week-start-date-picker', type="date", min=dataset_start, max=dataset_end, value=dataset_start),
                     ]),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=.5, children=[
                         dcc.Input(id='week-end-date-picker', type='date', min=dataset_start, max=dataset_end, value='2020-01-31')
                     ]),
-                    ddk.ControlItem(children=[
+                    ddk.ControlItem(width=1., children=[
                         html.Button(id='week-update', children='Update', style={'margin-left': '35%', 'margin-right': '20%'}),
                     ]),
                 ]),
@@ -326,7 +326,7 @@ app.layout = ddk.App(show_editor=False, theme=constants.theme, children=[
                 ])
             ]),
             ddk.Card(width=.75, children=[
-            ddk.CardHeader(id='percent-map-title'),
+                ddk.CardHeader(id='percent-map-title', children=' _ '),
                 dcc.Loading(dcc.Graph(
                     id='percent-map', 
                     style={'height': '65vh'},
@@ -771,6 +771,8 @@ def update_platform_data(in_platform_code):
         return ['data']
 
 
+import time 
+
 @app.callback(
     [
         Output('week-data', 'data'),
@@ -790,17 +792,36 @@ def week_update_data(week_click, min_nobs, in_week_start, in_week_end, in_week_v
     d1 = datetime.strptime(in_week_start, '%Y-%m-%d')
     d2 = datetime.strptime(in_week_end, '%Y-%m-%d')
     sunday1, sunday2 = make_sundays(d1, d2)
-    
+
     if min_nobs is None:
-        return exceptions.PreventUpdate
-    else:
-        min_nobs = int(min_nobs)
+        return ['data', '']
+    min_nobs = int(min_nobs)
+
     start_sunday = sunday1.isoformat()
     end_sunday = sunday2.isoformat()
+
+    t0 = time.perf_counter()
     df = db.counts_by_week(sunday1.strftime('%Y-%m-%d'), sunday2.strftime('%Y-%m-%d'), in_week_var)
+    payload = df.to_json()
+    print(
+        f"[week_update_data] range={start_sunday}..{end_sunday} var={in_week_var} "
+        f"shape={df.shape} payload_mb={len(payload.encode('utf-8')) / (1024**2):.2f} "
+        f"elapsed={time.perf_counter() - t0:.2f}s",
+        flush=True,
+    )
+
     tkey = f"week_data_{start_sunday}_{end_sunday}"
-    redis_instance.hset(tkey, CACHE_FIELD_WEEK_DATA, json.dumps(df.to_json()))
-    redis_instance.expire(tkey, constants.TIME_TO_LIVE)
+    r = redis.from_url(
+        os.environ["REDIS_URL"],
+        socket_keepalive=True,
+        health_check_interval=30,
+        retry_on_timeout=True,
+    )
+    try:
+        r.hset(tkey, CACHE_FIELD_WEEK_DATA, payload)
+        r.expire(tkey, constants.TIME_TO_LIVE)
+    finally:
+        r.close()
     return ['data', '']
 
 
@@ -821,9 +842,9 @@ def week_update_data(week_click, min_nobs, in_week_start, in_week_end, in_week_v
     ], prevent_initial_call=True
 )
 def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
-
+    print(f'in min nobs {in_min_nobs}')
     if in_min_nobs is None:
-        return [get_blank('Fill out the form on the left with the minimum number of observations, the parameter, and the date range and click "Update".'), '']
+        return [get_blank('You must type in a minimum nuber of obs to test.'), ' _ ']
     else:
         in_min_nobs = int(in_min_nobs)
 
@@ -832,8 +853,10 @@ def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
 
     sunday1, sunday2 = make_sundays(d1, d2)
 
-    jstr = json.loads(redis_instance.hget(f"week_data_{sunday1.isoformat()}_{sunday2.isoformat()}", "week_data"))
-    df = pd.read_json(StringIO(jstr))
+    jstr = redis_instance.hget(f"week_data_{sunday1.isoformat()}_{sunday2.isoformat()}", CACHE_FIELD_WEEK_DATA)
+    # if isinstance(jstr, bytes):
+    #     jstr = jstr.decode("utf-8")
+    df = pd.read_json(BytesIO(jstr))
     
 
 
@@ -846,8 +869,8 @@ def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
         df = df.loc[df['platform_type'].isin(in_plat)]
 
     # count
-    df = df.groupby(['gid', 'latitude', 'longitude', 'cell', 'obsweek', 'obsyear'], as_index=False).sum(['obs'])
-    df = df.loc[df['obs'] >= int(in_min_nobs)].groupby(['gid', 'latitude', 'longitude', 'cell'], as_index=False).count()
+    df = df.groupby(['gid', 'latitude', 'longitude', 'obsweek', 'obsyear'], as_index=False).sum(['obs'])
+    df = df.loc[df['obs'] >= int(in_min_nobs)].groupby(['gid', 'latitude', 'longitude'], as_index=False).count()
     
     df['percent'] = (df['obs']/weeks)*100.0
     df['percent'] = df['percent'].astype(int)
@@ -861,6 +884,8 @@ def make_week_map(new_data, in_plat, week_start, week_end, in_min_nobs, in_var):
     figure.update_geos(showland=True, landcolor='lightgrey', showocean=True, oceancolor="#9bedff", showlakes=True, lakecolor="#9bedff", coastlinecolor='black', coastlinewidth=1, resolution=50,
                     lataxis={'dtick':5, 'gridcolor': '#eee', "showgrid": True}, lonaxis={'dtick':5, 'gridcolor': '#eee', "showgrid": True},)
     return [figure, title]
+
+
 @app.callback(
     [
         Output('platform-summary-bar', 'figure'),

@@ -26,12 +26,15 @@ def get_storm_track(sid):
         FROM 
             `aw-8a5d408d-02e1-4907-9163-b4d.IBTRACS.storms`
         WHERE
-            SID="{sid}"
+            SID=@s_id
         ORDER BY 
             ISO_TIME
     '''
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("s_id","STRING",sid),
+        ])
     try: 
-        df = client.query(storm_query).to_dataframe()
+        df = client.query(storm_query,job_config=jobconfig).to_dataframe()
         return df
     except Exception as e:
         print(e)
@@ -48,14 +51,18 @@ def get_storms_by_year(year):
         FROM 
             `aw-8a5d408d-02e1-4907-9163-b4d.IBTRACS.storms`
         WHERE
-            ISO_TIME>="{year}-01-01" and ISO_TIME<="{year}-12-31"
+            ISO_TIME>=@start and ISO_TIME<=@end
         GROUP BY
             SID, NAME 
         ORDER BY 
             MIN_ISO_TIME,NAME,SID
     '''
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("start","STRING",year+"-01-01"),
+        bigquery.ScalarQueryParameter("end","STRING",year+"-12-31")
+        ])
     try: 
-        df = client.query(storm_query).to_dataframe()
+        df = client.query(storm_query,job_config=jobconfig).to_dataframe()
         return df
     except Exception as e:
         print(e)
@@ -70,12 +77,16 @@ def get_platforms(p_start_time, p_end_time):
         FROM
             `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.observations`
         WHERE
-            observation_date>='{}' and observation_date<='{}'
+            observation_date>=@pstart and observation_date<=@pend
         ORDER BY
             platform_code
-    '''.format(p_start_time, p_end_time)
+    '''#.format(p_start_time, p_end_time)
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("pstart","STRING",p_start_time),
+        bigquery.ScalarQueryParameter("pend","STRING",p_end_time)
+        ])
     try: 
-        df = client.query(platform_query).to_dataframe()
+        df = client.query(platform_query,job_config=jobconfig).to_dataframe()
         return df
     except Exception as e:
         print(e)
@@ -91,12 +102,16 @@ def get_platform_locations(p_start_time, p_end_time):
             INNER JOIN 
             (SELECT platform_code,MAX(observation_date) AS max_date, MIN(observation_depth) AS min_depth
             FROM `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.observations`
-            WHERE observation_date>='{p_start_time}' AND observation_date<='{p_end_time}'
+            WHERE observation_date>=@pstart AND observation_date<=@pend
             GROUP BY platform_code) a
             ON a.platform_code = t.platform_code AND a.min_depth = observation_depth AND a.max_date = observation_date
     '''
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("pstart","STRING",p_start_time),
+        bigquery.ScalarQueryParameter("pend","STRING",p_end_time)
+        ])
     try: 
-        df = client.query(location_query).to_dataframe()
+        df = client.query(location_query,job_config=jobconfig).to_dataframe()
         # Get the last entry for variables with multiple depths (couldn't quite figure it out with sql)
         df = df.groupby('platform_code', as_index=False).last()
         return df
@@ -122,10 +137,13 @@ def get_platform_data(in_platform_code):
             *
         FROM
             `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.observations`
-        WHERE platform_code IN {platform_constraint}
+        WHERE platform_code IN UNNEST(@pcon)
     '''
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ArrayQueryParameter("pcon","STRING",platform_constraint),
+        ])
     try:
-        df = client.query(platform_data).to_dataframe()
+        df = client.query(platform_data,job_config=jobconfig).to_dataframe()
         df['platform_code'] = df['platform_code'].astype(str)
         return df
     except Exception as e:
@@ -150,12 +168,17 @@ def get_summary_for_platform(start_time, end_time, in_platform_code):
         WHERE ST_CONTAINS(
             grid_cells.geometry,
             ST_GeogPoint(obs.longitude, obs.latitude)
-        ) AND obs.observation_date>='{}' AND obs.observation_date<='{}' AND platform_code IN {}
+        ) AND obs.observation_date>=@start AND obs.observation_date<=@end AND platform_code IN UNNEST(@pcon)
         GROUP BY gid
         ORDER BY gid
-    '''.format(start_time, end_time, platform_constraint)
+    '''#.format(start_time, end_time, platform_constraint)
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("start","STRING",start_time),
+        bigquery.ScalarQueryParameter("end","STRING",end_time),
+        bigquery.ArrayQueryParameter("pcon","STRING",platform_constraint)
+        ])
     try:
-        df = client.query(platform_summary).to_dataframe()
+        df = client.query(platform_summary,job_config=jobconfig).to_dataframe()
         return df
     except Exception as e:
         print(e)
@@ -165,34 +188,78 @@ def get_summary_for_platform(start_time, end_time, in_platform_code):
 def counts_by_week(start_time, end_time, parameter):
     # See comment in get_platform_data
     client = bigquery.Client()
+    week_count = """
+        SELECT
+            geo_id AS gid,
+            ST_X(ST_CENTROID(ANY_VALUE(geometry))) AS longitude,
+            ST_Y(ST_CENTROID(ANY_VALUE(geometry))) AS latitude,
+            platform_type,
+            COUNT(*) AS obs,
+            EXTRACT(WEEK FROM observation_date) AS obsweek,
+            EXTRACT(YEAR FROM observation_date) AS obsyear
+        FROM
+            `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.observations` AS nobs,
+            `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.grid-5-by-5` AS grid_cells
+        WHERE ST_CONTAINS(
+            grid_cells.geometry,
+            ST_GeogPoint(nobs.longitude, nobs.latitude)
+        ) 
+        AND nobs.observation_date >= @start_time 
+        AND nobs.observation_date < @end_time
+        AND EXTRACT(WEEK FROM observation_date) > 0 
+        AND EXTRACT(YEAR FROM observation_date) > 0 
+        AND CASE @param
+            WHEN 'platform_id' THEN nobs.platform_id IS NOT NULL
+            WHEN 'platform_code' THEN nobs.platform_code IS NOT NULL
+            WHEN 'platform_type' THEN nobs.platform_type IS NOT NULL
+            WHEN 'country' THEN nobs.country IS NOT NULL
+            WHEN 'observation_date' THEN nobs.observation_date IS NOT NULL
+            WHEN 'observation_depth' THEN nobs.observation_depth IS NOT NULL
+            WHEN 'sst' THEN nobs.sst IS NOT NULL
+            WHEN 'atmp' THEN nobs.atmp IS NOT NULL
+            WHEN 'precip' THEN nobs.precip IS NOT NULL
+            WHEN 'ztmp' THEN nobs.ztmp IS NOT NULL
+            WHEN 'zsal' THEN nobs.zsal IS NOT NULL
+            WHEN 'sss' THEN nobs.sss IS NOT NULL
+            WHEN 'slp' THEN nobs.slp IS NOT NULL
+            WHEN 'windspd' THEN nobs.windspd IS NOT NULL
+            WHEN 'winddir' THEN nobs.winddir IS NOT NULL
+            WHEN 'wvht' THEN nobs.wvht IS NOT NULL
+            WHEN 'waterlevel' THEN nobs.waterlevel IS NOT NULL
+            WHEN 'clouds' THEN nobs.clouds IS NOT NULL
+            WHEN 'dewpoint' THEN nobs.dewpoint IS NOT NULL
+            WHEN 'eastward_sea_water_velocity' THEN nobs.eastward_sea_water_velocity IS NOT NULL
+            WHEN 'northward_sea_water_velocity' THEN nobs.northward_sea_water_velocity IS NOT NULL
+            WHEN 'upward_sea_water_velocity' THEN nobs.upward_sea_water_velocity IS NOT NULL
+            WHEN 'rainfall_rate' THEN nobs.rainfall_rate IS NOT NULL
+            WHEN 'relative_humidity' THEN nobs.relative_humidity IS NOT NULL
+            WHEN 'sea_water_elec_conductivity' THEN nobs.sea_water_elec_conductivity IS NOT NULL
+            WHEN 'sea_water_pressure' THEN nobs.sea_water_pressure IS NOT NULL
+            WHEN 'sf_dnwelling_lngwv_flux_in_air' THEN nobs.sf_dnwelling_lngwv_flux_in_air IS NOT NULL
+            WHEN 'sf_dnwelling_shtwv_flux_in_air' THEN nobs.sf_dnwelling_shtwv_flux_in_air IS NOT NULL
+            WHEN 'waterlevel_met_res' THEN nobs.waterlevel_met_res IS NOT NULL
+            WHEN 'waterlevel_wrt_lcd' THEN nobs.waterlevel_wrt_lcd IS NOT NULL
+            WHEN 'water_col_ht' THEN nobs.water_col_ht IS NOT NULL
+            WHEN 'wind_to_direction' THEN nobs.wind_to_direction IS NOT NULL
+            WHEN 'longitude' THEN nobs.longitude IS NOT NULL
+            WHEN 'longitude360' THEN nobs.longitude360 IS NOT NULL
+            WHEN 'latitude' THEN nobs.latitude IS NOT NULL
+            ELSE FALSE
+        END
+        GROUP BY gid, platform_type, obsweek, obsyear
+        ORDER BY gid
+    """
 
-    
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("param", "STRING", parameter),
+            bigquery.ScalarQueryParameter("start_time", "TIMESTAMP", start_time),  # or "DATE" / "DATETIME" depending on schema
+            bigquery.ScalarQueryParameter("end_time", "TIMESTAMP", end_time),      # or "DATE" / "DATETIME"
+        ]
+    )
 
-    week_count = '''  
-            SELECT
-                geo_id AS gid,
-                ST_X(ST_CENTROID(ANY_VALUE(geometry))) AS longitude,
-                ST_Y(ST_CENTROID(ANY_VALUE(geometry))) AS latitude,
-                ANY_VALUE(geometry) as cell,
-                platform_type,
-                COUNT('{}') AS obs,
-                EXTRACT(WEEK from observation_date) as obsweek,
-                EXTRACT(YEAR from observation_date) as obsyear,
-            FROM
-                `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.observations` AS nobs,
-                `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.grid-5-by-5` AS grid_cells
-            WHERE ST_CONTAINS(
-                grid_cells.geometry,
-                ST_GeogPoint(nobs.longitude, nobs.latitude)
-            ) AND nobs.observation_date>='{}' AND nobs.observation_date<'{}' 
-              AND EXTRACT(WEEK from observation_date) > 0 
-              AND EXTRACT(YEAR from observation_date) > 0 
-              AND nobs.{} IS NOT NULL
-            GROUP BY gid, platform_type, obsweek, obsyear
-            ORDER BY gid     
-        '''.format(parameter, start_time, end_time, parameter)
     try:
-        df = client.query(week_count).to_dataframe()
+        df = client.query(week_count, job_config=job_config).to_dataframe()
         return df
     except Exception as e:
         print(e)
@@ -216,12 +283,16 @@ def get_summary(start_time, end_time):
         WHERE ST_CONTAINS(
             grid_cells.geometry,
             ST_GeogPoint(obs.longitude, obs.latitude)
-        ) and obs.observation_date>='{}' and obs.observation_date<='{}'
+        ) and obs.observation_date>=@start and obs.observation_date<=@end
         GROUP BY gid, platform_type
         ORDER BY gid
-    '''.format(start_time, end_time)
+    '''#.format(start_time, end_time)
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("start","STRING",start_time),
+        bigquery.ScalarQueryParameter("end","STRING",end_time),
+        ])
     try: 
-        df = client.query(summary).to_dataframe()
+        df = client.query(summary,job_config=jobconfig).to_dataframe()
         tdf = df.groupby(['gid', 'latitude', 'longitude'], as_index=False).sum()
         return df, tdf
     except Exception as e:
@@ -252,11 +323,14 @@ def get_data_from_bq(platform, time0, time1):
 def get_platform_info(platform):
     # See get_platform_data
     client = bigquery.Client()
-    sql = '''SELECT * FROM `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.metadata` WHERE WMO="{}" 
-             and observation_date=(SELECT max(observation_date) from `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.metadata` where WMO="{}")
+    sql = '''SELECT * FROM `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.metadata` WHERE WMO=@plat 
+             and observation_date=(SELECT max(observation_date) from `aw-8a5d408d-02e1-4907-9163-b4d.OSMC.metadata` where WMO=@plat)
           '''
-    sql = sql.format(platform, platform)
-    df = client.query(sql).to_dataframe()
+    jobconfig = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("plat","STRING",platform),
+        ])
+    # sql = sql.format(platform, platform)
+    df = client.query(sql,job_config=jobconfig).to_dataframe()
     df = df.dropna(axis=1)
     if df.empty:
         return df
