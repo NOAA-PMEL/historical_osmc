@@ -131,7 +131,14 @@ def get_platform_data(in_platform_code):
     
     client = bigquery.Client()
 
-    platform_constraint = '("' + '","'.join(in_platform_code) + '")'
+    # Ensure it's a list of strings (even if a single code is passed)
+    codes = in_platform_code if isinstance(in_platform_code, list) else [in_platform_code]
+
+    jobconfig = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter("pcon", "STRING", codes),
+        ]
+    )   
     platform_data = f'''
         SELECT
             *
@@ -140,7 +147,7 @@ def get_platform_data(in_platform_code):
         WHERE platform_code IN UNNEST(@pcon)
     '''
     jobconfig = bigquery.QueryJobConfig(query_parameters=[
-        bigquery.ArrayQueryParameter("pcon","STRING",platform_constraint),
+        bigquery.ArrayQueryParameter("pcon","STRING", codes),
         ])
     try:
         df = client.query(platform_data,job_config=jobconfig).to_dataframe()
